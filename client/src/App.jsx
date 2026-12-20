@@ -1,4 +1,4 @@
-import React, { useContext, useEffect } from "react";
+import React, { useContext, useEffect, useState } from "react";
 import "./App.css";
 import { BrowserRouter as Router, Routes, Route } from "react-router-dom";
 import Home from "./pages/Home";
@@ -13,22 +13,41 @@ import OtpVerification from "./pages/OtpVerification";
 
 const App = () => {
   const { setIsAuthenticated, setUser } = useContext(Context);
+  const [isCheckingSession, setIsCheckingSession] = useState(true);
 
   useEffect(() => {
+    let isCurrent = true;
+
     const getUser = async () => {
       await axios
         .get("http://localhost:4000/api/v1/user/me", { withCredentials: true })
         .then((res) => {
+          if (!isCurrent) return;
           setUser(res.data.user);
           setIsAuthenticated(true);
         })
-        .catch((err) => {
+        .catch(() => {
+          if (!isCurrent) return;
           setUser(null);
           setIsAuthenticated(false);
+        })
+        .finally(() => {
+          if (isCurrent) {
+            setIsCheckingSession(false);
+          }
         });
     };
+
     getUser();
+
+    return () => {
+      isCurrent = false;
+    };
   }, []);
+
+  if (isCheckingSession) {
+    return <p role="status">Checking session...</p>;
+  }
 
   return (
     <>
