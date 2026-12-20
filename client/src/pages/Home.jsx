@@ -6,7 +6,7 @@ import "../styles/Home.css";
 import { toast } from "react-toastify";
 import axios from "axios";
 import { Context } from "../main";
-import { Navigate, useNavigate } from "react-router-dom";
+import { Navigate } from "react-router-dom";
 import Footer from "../layout/Footer";
 
 const Home = () => {
@@ -14,16 +14,20 @@ const Home = () => {
 
   const logout = async () => {
     await axios
-      .get("http://localhost:4000/api/v1/user/logout", {
-        withCredentials: true,
-      })
+      .post(
+        "http://localhost:4000/api/v1/user/logout",
+        {}, // Empty body zaroori hai POST request mein
+        {
+          withCredentials: true,
+        }
+      )
       .then((res) => {
         toast.success(res.data.message);
         setUser(null);
         setIsAuthenticated(false);
       })
       .catch((err) => {
-        toast.error(err.response.data.message);
+        toast.error(err.response?.data?.message || "Logout failed");
         console.error(err);
       });
   };

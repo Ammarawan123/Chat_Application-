@@ -1,21 +1,35 @@
-import { CatchAsyncError } from "./catchAsyncError.js";
 import ErrorHandler from "./error.js";
 import jwt from "jsonwebtoken";
 import { findUserById } from "../models/useModel.js";
 
-export const isAuthenticated = CatchAsyncError(async (req, res, next) => {
-  const { token } = req.cookies;
-  if (!token) {
-    return next(new ErrorHandler("User is not authenticated.", 400));
+export const isAuthenticated = async (request, reply) => {
+  const token = request.cookies?.token;
+  if (!token || typeof token !== "string") {
+    throw new ErrorHandler("User is not authenticated.", 401);
   }
-  const decoded = jwt.verify(token, process.env.JWT_SECRET_KEY);
+
+  if (!process.env.JWT_SECRET_KEY) {
+    throw new ErrorHandler("Server configuration error.", 500);
+  }
+
+  // Algorithm pinning (HS256)
+  const decoded = jwt.verify(token, process.env.JWT_SECRET_KEY, {
+    algorithms: ["HS256"],
+  });
 
   const user = await findUserById(decoded.id);
   if (!user) {
-    return next(new ErrorHandler("User not found.", 404));
+    throw new ErrorHandler("User not found.", 404);
   }
 
-  req.user = user;
+  // Password reset ke baad purane tokens reject karne ke liye
+  if (
+    decoded.tokenVersion !== undefined &&
+    user.token_version !== undefined &&
+    decoded.tokenVersion !== user.token_version
+  ) {
+    throw new ErrorHandler("Session expired. Please log in again.", 401);
+  }
 
-  next();
-});
+  request.user = user;
+};

@@ -1,6 +1,4 @@
-
 import ErrorHandler from "../middlewares/error.js";
-import { CatchAsyncError } from "../middlewares/catchAsyncError.js";
 import {
   createUser,
   findUserByEmail,
@@ -9,6 +7,7 @@ import {
   comparePassword,
   generateVerificationCode,
   saveVerificationCode,
+  incrementOtpAttempts,
   findUnverifiedUsers,
   deleteOtherUnverifiedUsers,
   verifyUser,
@@ -33,8 +32,11 @@ const client = twilio(
 // HELPER FUNCTIONS
 // ============================================
 
+const isNonEmptyString = (val) =>
+  typeof val === "string" && val.trim().length > 0;
+
 const validatePhoneNumber = (phone) => {
-  return /^\+923\d{9}$/.test(phone);
+  return typeof phone === "string" && /^\+923\d{9}$/.test(phone);
 };
 
 const validatePassword = (password) => {
@@ -45,22 +47,30 @@ const validatePassword = (password) => {
   );
 };
 
-const sendAuthToken = (user, statusCode, message, res) => {
-  const token = generateToken(user.id);
+const timingSafeEqualString = (a, b) => {
+  const bufA = Buffer.from(String(a), "utf8");
+  const bufB = Buffer.from(String(b), "utf8");
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+};
+
+const sendAuthToken = (user, statusCode, message, reply) => {
+  const token = generateToken(user.id, user.token_version ?? 0);
 
   const cookieOptions = {
+    path: "/",
     httpOnly: true,
     secure: process.env.NODE_ENV === "production",
-    sameSite: "lax",
+    sameSite: "lax", // Same-site ho to "strict" kar dein
+    maxAge: 7 * 24 * 60 * 60, // 7 days (seconds)
   };
 
-  res
-    .status(statusCode)
-    .cookie("token", token, cookieOptions)
-    .json({
+  return reply
+    .setCookie("token", token, cookieOptions)
+    .code(statusCode)
+    .send({
       success: true,
       message,
-      token,
       user: {
         id: user.id,
         name: user.name,
@@ -78,33 +88,19 @@ const sendAuthToken = (user, statusCode, message, res) => {
 function generateEmailTemplate(verificationCode) {
   return `
     <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; padding: 20px; border: 1px solid #ddd; border-radius: 8px; background-color: #f9f9f9;">
-
-      <h2 style="color: #4CAF50; text-align: center;">
-        Verification Code
-      </h2>
-
+      <h2 style="color: #4CAF50; text-align: center;">Verification Code</h2>
       <p>Dear User,</p>
-
       <p>Your verification code is:</p>
-
       <div style="text-align: center; margin: 20px 0;">
         <span style="font-size: 24px; font-weight: bold; color: #4CAF50;">
           ${verificationCode}
         </span>
       </div>
-
-      <p>
-        Please use this code to verify your account.
-        The code will expire in 10 minutes.
-      </p>
-
+      <p>Please use this code to verify your account. The code will expire in 10 minutes.</p>
       <p>If you did not request this, please ignore this email.</p>
-
       <footer style="margin-top: 20px; text-align: center;">
-        Thank you,<br />
-        Your Company Team
+        Thank you,<br />Your Company Team
       </footer>
-
     </div>
   `;
 }
@@ -119,7 +115,7 @@ async function sendVerificationCode(
   name,
   email,
   phone,
-  res
+  reply
 ) {
   if (verificationMethod === "email") {
     await sendEmail({
@@ -128,17 +124,14 @@ async function sendVerificationCode(
       message: generateEmailTemplate(verificationCode),
     });
 
-    return res.status(200).json({
+    return reply.code(200).send({
       success: true,
       message: `Verification email successfully sent to ${name}`,
     });
   }
 
   if (verificationMethod === "phone") {
-    const codeWithSpaces = verificationCode
-      .toString()
-      .split("")
-      .join(" ");
+    const codeWithSpaces = verificationCode.toString().split("").join(" ");
 
     await client.calls.create({
       twiml: `
@@ -153,305 +146,272 @@ async function sendVerificationCode(
       to: phone,
     });
 
-    return res.status(200).json({
+    return reply.code(200).send({
       success: true,
       message: "OTP sent successfully.",
     });
   }
 
-  throw new Error("Invalid verification method.");
+  throw new ErrorHandler("Invalid verification method.", 400);
 }
 
 // ============================================
 // REGISTER
 // ============================================
 
-export const register = CatchAsyncError(async (req, res, next) => {
-  const { name, email, phone, password, verificationMethod } = req.body;
+export const register = async (request, reply) => {
+  const { name, email, phone, password, verificationMethod } =
+    request.body || {};
 
-  // Validate required fields
-  if (!name || !email || !phone || !password || !verificationMethod) {
-    return next(new ErrorHandler("All fields are required.", 400));
+  if (
+    !isNonEmptyString(name) ||
+    !isNonEmptyString(email) ||
+    !isNonEmptyString(phone) ||
+    !isNonEmptyString(password) ||
+    !isNonEmptyString(verificationMethod)
+  ) {
+    throw new ErrorHandler("All fields are required.", 400);
   }
 
   const normalizedEmail = email.trim().toLowerCase();
 
   if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
-    return next(new ErrorHandler("Invalid email address.", 400));
+    throw new ErrorHandler("Invalid email address.", 400);
   }
 
   if (!validatePhoneNumber(phone)) {
-    return next(new ErrorHandler("Invalid phone number.", 400));
+    throw new ErrorHandler("Invalid phone number.", 400);
   }
 
   if (!validatePassword(password)) {
-    return next(
-      new ErrorHandler(
-        "Password must contain between 8 and 32 characters.",
-        400
-      )
+    throw new ErrorHandler(
+      "Password must contain between 8 and 32 characters.",
+      400
     );
   }
 
   if (!["email", "phone"].includes(verificationMethod)) {
-    return next(new ErrorHandler("Invalid verification method.", 400));
+    throw new ErrorHandler("Invalid verification method.", 400);
   }
 
-  // Check existing email
   const existingEmailUser = await findUserByEmail(normalizedEmail, true);
 
   if (existingEmailUser?.account_verified) {
-    return next(
-      new ErrorHandler("Email is already registered.", 400)
-    );
+    throw new ErrorHandler("Email is already registered.", 400);
   }
 
-  // Check existing phone
   const existingPhoneUser = await findUserByPhone(phone);
 
-  if (
-    existingPhoneUser &&
-    existingPhoneUser.id !== existingEmailUser?.id
-  ) {
-    return next(
-      new ErrorHandler("Phone number is already registered.", 400)
-    );
+  if (existingPhoneUser && existingPhoneUser.id !== existingEmailUser?.id) {
+    throw new ErrorHandler("Phone number is already registered.", 400);
   }
 
-  // Find pending registration attempts
-  const pendingUsers = await findUnverifiedUsers(
-    normalizedEmail,
-    phone
-  );
+  const pendingUsers = await findUnverifiedUsers(normalizedEmail, phone);
 
   if (pendingUsers.length > 3) {
-    return next(
-      new ErrorHandler(
-        "Maximum registration attempts exceeded. Please try again later.",
-        429
-      )
+    throw new ErrorHandler(
+      "Maximum registration attempts exceeded. Please try again later.",
+      429
     );
   }
 
-  // Reuse existing unverified account or create a new account
-  const user = existingEmailUser || await createUser({
-    name,
-    email: normalizedEmail,
-    phone,
-    password,
-  });
+  const user =
+    existingEmailUser ||
+    (await createUser({
+      name: name.trim(),
+      email: normalizedEmail,
+      phone,
+      password,
+    }));
 
-  // Generate and save OTP
   const verificationCode = generateVerificationCode();
 
   await saveVerificationCode(user.id, verificationCode);
 
-  // Send OTP
-  await sendVerificationCode(
+  return await sendVerificationCode(
     verificationMethod,
     verificationCode,
-    name,
+    name.trim(),
     normalizedEmail,
     phone,
-    res
+    reply
   );
-});
+};
 
 // ============================================
 // VERIFY OTP
 // ============================================
 
-export const verifyOTP = CatchAsyncError(async (req, res, next) => {
-  const { email, otp, phone } = req.body;
+export const verifyOTP = async (request, reply) => {
+  const { email, otp, phone } = request.body || {};
 
   if (!otp || (!email && !phone)) {
-    return next(
-      new ErrorHandler("Email or phone and OTP are required.", 400)
-    );
+    throw new ErrorHandler("Email or phone and OTP are required.", 400);
+  }
+
+  if (email && typeof email !== "string") {
+    throw new ErrorHandler("Invalid email format.", 400);
   }
 
   if (phone && !validatePhoneNumber(phone)) {
-    return next(new ErrorHandler("Invalid phone number.", 400));
+    throw new ErrorHandler("Invalid phone number.", 400);
   }
 
   if (!/^\d{5}$/.test(String(otp))) {
-    return next(new ErrorHandler("Invalid OTP format.", 400));
+    throw new ErrorHandler("Invalid OTP format.", 400);
   }
 
-  const normalizedEmail = email
-    ? email.trim().toLowerCase()
-    : null;
+  const normalizedEmail = email ? email.trim().toLowerCase() : null;
 
   const userEntries = await findUnverifiedUsers(
     normalizedEmail,
     phone || null
   );
 
-  // Match the supplied identifiers
   const user = userEntries.find((entry) => {
-    const emailMatches = !normalizedEmail ||
-      entry.email === normalizedEmail;
-
-    const phoneMatches = !phone ||
-      entry.phone === phone;
-
+    const emailMatches = !normalizedEmail || entry.email === normalizedEmail;
+    const phoneMatches = !phone || entry.phone === phone;
     return emailMatches && phoneMatches;
   });
 
   if (!user) {
-    return next(new ErrorHandler("User not found.", 404));
+    throw new ErrorHandler("Invalid OTP or verification details.", 400);
   }
 
-  // Check OTP
-  if (Number(user.verification_code) !== Number(otp)) {
-    return next(new ErrorHandler("Invalid OTP.", 400));
+  if (user.otp_attempts >= 5) {
+    throw new ErrorHandler(
+      "Too many failed attempts. Please request a new OTP.",
+      429
+    );
   }
 
-  // Check OTP expiration
+  // Timing-safe comparison + failed attempt tracking
+  if (!timingSafeEqualString(user.verification_code, otp)) {
+    await incrementOtpAttempts(user.id);
+    throw new ErrorHandler("Invalid OTP or verification details.", 400);
+  }
+
   const currentTime = Date.now();
-
-  const expiryTime = new Date(
-    user.verification_code_expire
-  ).getTime();
+  const expiryTime = new Date(user.verification_code_expire).getTime();
 
   if (!expiryTime || currentTime > expiryTime) {
-    return next(new ErrorHandler("OTP has expired.", 400));
+    throw new ErrorHandler("OTP has expired.", 400);
   }
 
-  // Delete other pending registrations
-  await deleteOtherUnverifiedUsers(
-    user.id,
-    user.email,
-    user.phone
-  );
+  await deleteOtherUnverifiedUsers(user.id, user.email, user.phone);
 
-  // Verify account
   const verifiedUser = await verifyUser(user.id);
 
   if (!verifiedUser) {
-    return next(new ErrorHandler("Account verification failed.", 500));
+    throw new ErrorHandler("Account verification failed.", 500);
   }
 
-  sendAuthToken(
+  return sendAuthToken(
     verifiedUser,
     200,
     "Account verified successfully.",
-    res
+    reply
   );
-});
+};
 
 // ============================================
 // LOGIN
 // ============================================
 
-export const login = CatchAsyncError(async (req, res, next) => {
-  const { email, password } = req.body;
+export const login = async (request, reply) => {
+  const { email, password } = request.body || {};
 
-  if (!email || !password) {
-    return next(
-      new ErrorHandler("Email and password are required.", 400)
-    );
+  if (!isNonEmptyString(email) || !isNonEmptyString(password)) {
+    throw new ErrorHandler("Email and password are required.", 400);
   }
 
   const normalizedEmail = email.trim().toLowerCase();
 
-  // Fetch user including password hash
   const user = await findUserByEmail(normalizedEmail, true);
 
   if (!user || !user.account_verified) {
-    return next(
-      new ErrorHandler("Invalid email or password.", 401)
-    );
+    throw new ErrorHandler("Invalid email or password.", 401);
   }
 
-  // Compare password
-  const isPasswordMatched = await comparePassword(
-    password,
-    user.password
-  );
+  const isPasswordMatched = await comparePassword(password, user.password);
 
   if (!isPasswordMatched) {
-    return next(
-      new ErrorHandler("Invalid email or password.", 401)
-    );
+    throw new ErrorHandler("Invalid email or password.", 401);
   }
 
-  sendAuthToken(
-    user,
-    200,
-    "User logged in successfully.",
-    res
-  );
-});
+  return sendAuthToken(user, 200, "User logged in successfully.", reply);
+};
 
 // ============================================
 // LOGOUT
 // ============================================
 
-export const logout = CatchAsyncError(async (req, res, next) => {
-  res
-    .status(200)
+export const logout = async (request, reply) => {
+  return reply
     .clearCookie("token", {
+      path: "/",
       httpOnly: true,
       secure: process.env.NODE_ENV === "production",
       sameSite: "lax",
     })
-    .json({
+    .code(200)
+    .send({
       success: true,
       message: "Logged out successfully.",
     });
-});
+};
 
 // ============================================
 // GET CURRENT USER
 // ============================================
 
-export const getUser = CatchAsyncError(async (req, res, next) => {
-  // req.user should be populated by authentication middleware
-  const userId = req.user?.id;
+export const getUser = async (request, reply) => {
+  const userId = request.user?.id;
 
   if (!userId) {
-    return next(new ErrorHandler("Unauthorized.", 401));
+    throw new ErrorHandler("Unauthorized.", 401);
   }
 
   const user = await findUserById(userId);
 
   if (!user) {
-    return next(new ErrorHandler("User not found.", 404));
+    throw new ErrorHandler("User not found.", 404);
   }
 
-  res.status(200).json({
+  return reply.code(200).send({
     success: true,
     user,
   });
-});
+};
 
 // ============================================
 // FORGOT PASSWORD
 // ============================================
 
-export const forgotPassword = CatchAsyncError(async (req, res, next) => {
-  const { email } = req.body;
+export const forgotPassword = async (request, reply) => {
+  const { email } = request.body || {};
 
-  if (!email) {
-    return next(new ErrorHandler("Email is required.", 400));
+  if (!isNonEmptyString(email)) {
+    throw new ErrorHandler("Email is required.", 400);
   }
 
   const normalizedEmail = email.trim().toLowerCase();
 
   const user = await findUserByEmail(normalizedEmail);
 
+  // User enumeration se bachne ke liye hamesha generic 200 response
   if (!user || !user.account_verified) {
-    return next(new ErrorHandler("User not found.", 404));
+    return reply.code(200).send({
+      success: true,
+      message: "If an account with that email exists, a reset link has been sent.",
+    });
   }
 
-  // Generate reset token
   const { resetToken, hashedToken } = generateResetPasswordToken();
 
   await saveResetPasswordToken(user.id, hashedToken);
 
-  const resetPasswordUrl =
-    `${process.env.FRONTEND_URL}/password/reset/${resetToken}`;
+  const resetPasswordUrl = `${process.env.FRONTEND_URL}/password/reset/${resetToken}`;
 
   const message = `
     Your password reset link is:
@@ -470,97 +430,77 @@ export const forgotPassword = CatchAsyncError(async (req, res, next) => {
       message,
     });
 
-    return res.status(200).json({
+    return reply.code(200).send({
       success: true,
-      message: `Password reset email sent to ${user.email}.`,
+      message: "If an account with that email exists, a reset link has been sent.",
     });
   } catch (error) {
-    // Remove reset token if email delivery fails
     await poolCleanupResetToken(user.id);
-
     throw error;
   }
-});
+};
 
 // ============================================
 // RESET PASSWORD
 // ============================================
 
-export const resetPassword = CatchAsyncError(async (req, res, next) => {
-  const { token } = req.params;
+export const resetPassword = async (request, reply) => {
+  const { token } = request.params;
+  const { password, confirmPassword } = request.body || {};
 
-  const { password, confirmPassword } = req.body;
-
-  if (!password || !confirmPassword) {
-    return next(
-      new ErrorHandler("Password and confirm password are required.", 400)
-    );
+  if (!isNonEmptyString(password) || !isNonEmptyString(confirmPassword)) {
+    throw new ErrorHandler("Password and confirm password are required.", 400);
   }
 
   if (!validatePassword(password)) {
-    return next(
-      new ErrorHandler(
-        "Password must contain between 8 and 32 characters.",
-        400
-      )
+    throw new ErrorHandler(
+      "Password must contain between 8 and 32 characters.",
+      400
     );
   }
 
   if (password !== confirmPassword) {
-    return next(
-      new ErrorHandler(
-        "Password and confirm password do not match.",
-        400
-      )
+    throw new ErrorHandler(
+      "Password and confirm password do not match.",
+      400
     );
   }
 
-  if (!token) {
-    return next(new ErrorHandler("Reset token is required.", 400));
+  if (!isNonEmptyString(token)) {
+    throw new ErrorHandler("Reset token is required.", 400);
   }
 
-  // Hash incoming token
-  const hashedToken = crypto
-    .createHash("sha256")
-    .update(token)
-    .digest("hex");
+  const hashedToken = crypto.createHash("sha256").update(token).digest("hex");
 
-  // Find user with valid, unexpired token
   const user = await findUserByResetToken(hashedToken);
 
   if (!user) {
-    return next(
-      new ErrorHandler(
-        "Reset password token is invalid or expired.",
-        400
-      )
+    throw new ErrorHandler(
+      "Reset password token is invalid or expired.",
+      400
     );
   }
 
-  // Update password and clear reset token
-  const updatedUser = await updatePassword(
-    user.id,
-    password
-  );
+  const updatedUser = await updatePassword(user.id, password);
 
   if (!updatedUser) {
-    return next(new ErrorHandler("Password update failed.", 500));
+    throw new ErrorHandler("Password update failed.", 500);
   }
 
-  sendAuthToken(
+  return sendAuthToken(
     updatedUser,
     200,
     "Password reset successfully.",
-    res
+    reply
   );
-});
+};
 
 // ============================================
 // CLEANUP HELPER
 // ============================================
 
 async function poolCleanupResetToken(userId) {
-  const { pool } = await import("../config/dbconnection.js");
+  const { pool } = await import("../database/dbconnection.js");
 
   await pool.query(
     `UPDATE users

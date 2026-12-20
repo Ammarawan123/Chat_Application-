@@ -1,21 +1,17 @@
-import nodeMailer from "nodemailer";
-
-export const sendEmail = async ({ email, subject, message }) => {
-  const transporter = nodeMailer.createTransport({
-    host: process.env.SMTP_HOST,
-    service: process.env.SMTP_SERVICE,
-    port: process.env.SMTP_PORT,
-    auth: {
-      user: process.env.SMTP_MAIL,
-      pass: process.env.SMTP_PASSWORD,
-    },
-  });
-
-  const options = {
-    from: process.env.SMTP_MAIL,
-    to: email,
-    subject,
-    html: message,
-  };
-  await transporter.sendMail(options);
+export const sendToken = (user, statusCode, message, res) => {
+  const token = user.generateToken();
+  res
+    .status(statusCode)
+    .cookie("token", token, {
+      expires: new Date(
+        Date.now() + process.env.COOKIE_EXPIRE * 24 * 60 * 60 * 1000
+      ),
+      httpOnly: true,
+    })
+    .json({
+      success: true,
+      user,
+      message,
+      token,
+    });
 };
